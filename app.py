@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 
+import explain
 import sleeper_client as sc
 from analysis import SCHEMA_VERSION, LeagueData, MAX_WEEK
 from ktc import KTCValues
@@ -259,9 +260,328 @@ c2.metric("Current week", ld.state.get("week"))
 c3.metric("Trades found", len(trades))
 c4.metric("Teams", league.get("total_rosters") or len(ld.rosters))
 
-tab_board, tab_trades, tab_machine = st.tabs(
-    ["\U0001F3C6 Trader Leaderboard", "\U0001F504 Trade History", "\U0001F9EE Trade Calculator"]
+
+@st.cache_resource(show_spinner=False)
+def load_ktc(superflex: bool, te_premium: bool):
+    return KTCValues(superflex=superflex, te_premium=te_premium)
+
+
+# Shared by My Team and Trade Calculator. A KTC failure must not be fatal —
+# the leaderboard and trade history don't need it, so record the error and let
+# the tabs that do need values report it themselves.
+ktc = None
+ktc_error = None
+try:
+    ktc = load_ktc(ld.is_superflex, ld.has_te_premium)
+except Exception as e:
+    ktc_error = str(e)
+
+KTC_FORMAT = ("Superflex" if ld.is_superflex else "1QB") + (
+    " + TE premium" if ld.has_te_premium else ""
 )
+
+picks_by_roster = ld.owned_picks()
+roster_ids = sorted(ld.roster_by_id)
+labels = {rid: f"{ld.team_name(rid)} ({ld.manager_name(rid)})" for rid in roster_ids}
+
+
+def asset_options(roster_id: int) -> dict[str, ValuedAsset]:
+    """Every tradeable asset this roster controls, best value first."""
+    options: dict[str, ValuedAsset] = {}
+    if ktc is None:
+        return options
+
+    for pid in (ld.roster_by_id[roster_id].get("players") or []):
+        name = ld.player_display_name(pid)
+        player = ld.players.get(pid) or {}
+        if not player:
+            continue
+        value = ktc.player_value(name)
+        pos = player.get("position") or "?"
+        team = player.get("team") or "FA"
+        if value is None:
+            options[f"{name} ({pos}-{team}) — unranked"] = ValuedAsset(
+                f"{name} ({pos})", 0, ranked=False, note="outside KTC's top 500"
+            )
+        else:
+            options[f"{name} ({pos}-{team}) — {value}"] = ValuedAsset(f"{name} ({pos})", value)
+
+    for season, rnd, original in picks_by_roster.get(roster_id, []):
+        value, used = ktc.pick_value(season, rnd)
+        origin = "" if original == roster_id else f" via {ld.team_name(original)}"
+        ordinal = {1: "1st", 2: "2nd", 3: "3rd"}.get(rnd, f"{rnd}th")
+        base = f"{season} {ordinal}{origin}"
+        if value is None:
+            options[f"{base} — unranked"] = ValuedAsset(base, 0, ranked=False, note="not valued by KTC")
+        else:
+            options[f"{base} — {value}"] = ValuedAsset(base, value, note=used)
+
+    return dict(sorted(options.items(), key=lambda kv: kv[1].value, reverse=True))
+
+
+def position_counts(roster_id: int) -> dict[str, int]:
+    """Players at each position — context for the AI explanation."""
+    counts: dict[str, int] = {}
+    for pid in (ld.roster_by_id[roster_id].get("players") or []):
+        pos = (ld.players.get(pid) or {}).get("position")
+        if pos:
+            counts[pos] = counts.get(pos, 0) + 1
+    return counts
+
+
+tab_team, tab_board, tab_trades, tab_machine = st.tabs(
+    ["\U0001F455 My Team", "\U0001F3C6 Trader Leaderboard",
+     "\U0001F504 Trade History", "\U0001F9EE Trade Calculator"]
+)
+
+SLOT_LABELS = {
+    "SUPER_FLEX": "SFLEX", "FLEX": "FLEX", "REC_FLEX": "WRTE",
+    "IDP_FLEX": "IDP", "DEF": "DEF", "K": "K",
+}
+EXPLAIN_LIMIT = 15  # per browser session — this is a public app and calls cost money
+
+
+with tab_team:
+    if my_roster_id is None:
+        st.warning(
+            f"**{md(user.get('display_name'))}** doesn't have a roster in this league, "
+            "so there's no team to show. The other tabs still work."
+        )
+        st.stop()
+
+    breakdown = ld.roster_breakdown(my_roster_id)
+    end_week = ld.current_scoreable_week()
+
+    def roster_rows() -> list[dict]:
+        rows = []
+
+        def add(section: str, pid: str):
+            player = ld.players.get(pid) or {}
+            name = ld.player_display_name(pid)
+            value = ktc.player_value(name) if ktc else None
+            rows.append({
+                "Slot": section,
+                "Player": name,
+                "Pos": player.get("position") or "—",
+                "NFL": player.get("team") or "FA",
+                "KTC": value if value is not None else 0,
+                "Points": ld.player_points_since(pid, 1, end_week),
+                "_pid": pid,
+                "_injury": player.get("injury_status") or "",
+            })
+
+        for slot, pid in breakdown["lineup"]:
+            if pid:
+                add(SLOT_LABELS.get(slot, slot), pid)
+            else:
+                rows.append({"Slot": SLOT_LABELS.get(slot, slot), "Player": "— empty —",
+                             "Pos": "—", "NFL": "—", "KTC": 0, "Points": 0.0,
+                             "_pid": None, "_injury": ""})
+        for pid in breakdown["bench"]:
+            add("BN", pid)
+        for pid in breakdown["taxi"]:
+            add("TAXI", pid)
+        for pid in breakdown["reserve"]:
+            add("IR", pid)
+        return rows
+
+    rows = roster_rows()
+    roster_df = pd.DataFrame(rows)
+
+    starters = [r for r in rows if r["_pid"] and r["Slot"] not in ("BN", "TAXI", "IR")]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Players", len([r for r in rows if r["_pid"]]))
+    m2.metric("Starter points", f"{sum(r['Points'] for r in starters):,.1f}")
+    m3.metric("Roster KTC", f"{sum(r['KTC'] for r in rows):,}")
+    hurt = [r for r in rows if r["_injury"]]
+    m4.metric("Injury flags", len(hurt))
+
+    st.caption("Select a row to see that player's week-by-week scoring.")
+    event = st.dataframe(
+        roster_df.drop(columns=["_pid", "_injury"]),
+        width="stretch",
+        hide_index=True,
+        height=(len(roster_df) + 1) * 35 + 3,
+        on_select="rerun",
+        selection_mode="single-row",
+        column_config={
+            "KTC": st.column_config.NumberColumn("KTC", format="%d",
+                                                 help=f"KeepTradeCut {KTC_FORMAT} dynasty value"),
+            "Points": st.column_config.NumberColumn("Points", format="%.1f",
+                                                    help="Points scored this season under your league's scoring"),
+        },
+        key=f"roster_{ld.league_id}_{my_roster_id}",
+    )
+
+    picked = event.selection.rows if event and event.selection else []
+    if picked:
+        row = rows[picked[0]]
+        if row["_pid"] is None:
+            st.info("That lineup slot is empty.")
+        else:
+            prof = ld.player_profile(row["_pid"])
+            st.divider()
+
+            head_l, head_r = st.columns([3, 1])
+            with head_l:
+                st.subheader(md(prof["name"]))
+                bits = [f"{prof['position']} · {prof['team']}"]
+                if prof["age"]:
+                    bits.append(f"age {prof['age']}")
+                if prof["years_exp"] is not None:
+                    bits.append("rookie" if prof["years_exp"] == 0 else f"{prof['years_exp']} yrs exp")
+                if prof["height"] and prof["weight"]:
+                    bits.append(f"{prof['height']}, {prof['weight']} lb")
+                if prof["college"]:
+                    bits.append(prof["college"])
+                st.caption(" · ".join(md(b) for b in bits))
+                if prof["injury_status"]:
+                    st.warning(f"Injury status: **{md(prof['injury_status'])}**")
+            with head_r:
+                ktc_value = ktc.player_value(prof["name"]) if ktc else None
+                st.metric("KTC value", f"{ktc_value:,}" if ktc_value is not None else "unranked")
+
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric("Season points", f"{prof['total_points']:,.1f}")
+            s2.metric("Games played", prof["games_played"])
+            s3.metric("Per game", f"{prof['avg_points']:,.1f}")
+            best = prof["best_week"]
+            s4.metric("Best week", f"{best['points']:.1f}" if best else "—",
+                      delta=f"Week {best['week']}" if best else None, delta_color="off")
+
+            played_weeks = [w for w in prof["weeks"] if w["played"]]
+            if played_weeks:
+                chart = pd.DataFrame(
+                    {"Points": [w["points"] for w in played_weeks]},
+                    index=[f"Wk {w['week']}" for w in played_weeks],
+                )
+                st.bar_chart(chart, height=200)
+                missed = [w["week"] for w in prof["weeks"] if not w["played"]]
+                if missed:
+                    st.caption(
+                        "Did not appear in week"
+                        + ("s " if len(missed) > 1 else " ")
+                        + ", ".join(str(w) for w in missed)
+                    )
+            else:
+                st.info("No games played yet this season.")
+
+    # ---------------------------------------------------------- trade draft
+    st.divider()
+    st.subheader("Draft a trade")
+    st.caption(
+        "Build an offer from your roster and grade it. **Nothing is sent** — Sleeper's "
+        "public API is read-only, so take anything you like here into the Sleeper app yourself."
+    )
+
+    if ktc is None:
+        st.error(f"Couldn't load KeepTradeCut values: {ktc_error}")
+    else:
+        partners = [r for r in roster_ids if r != my_roster_id]
+        partner_id = st.selectbox(
+            "Trade with", partners, format_func=lambda r: labels[r],
+            key=f"draft_partner_{ld.league_id}",
+        )
+
+        mine = asset_options(my_roster_id)
+        theirs = asset_options(partner_id)
+
+        give_col, get_col = st.columns(2)
+        with give_col:
+            st.markdown(f"**You send** — {md(ld.team_name(my_roster_id))}")
+            give = st.multiselect(
+                "You send", list(mine), label_visibility="collapsed",
+                placeholder="Choose players or picks",
+                key=f"draft_give_{ld.league_id}_{my_roster_id}",
+            )
+        with get_col:
+            st.markdown(f"**You receive** — {md(ld.team_name(partner_id))}")
+            get = st.multiselect(
+                "You receive", list(theirs), label_visibility="collapsed",
+                placeholder="Choose players or picks",
+                key=f"draft_get_{ld.league_id}_{partner_id}",
+            )
+
+        if not give or not get:
+            st.info("Pick at least one asset on each side to grade the offer.")
+        else:
+            my_side = SideValuation([mine[k] for k in give])
+            their_side = SideValuation([theirs[k] for k in get])
+            verdict = evaluate(my_side, their_side)
+
+            v1, v2, v3 = st.columns(3)
+            v1.metric("You give up", f"{my_side.adjusted_total:,.0f}")
+            v2.metric("You get back", f"{their_side.adjusted_total:,.0f}")
+            v3.metric("Net to you",
+                      f"{their_side.adjusted_total - my_side.adjusted_total:+,.0f}",
+                      delta=f"{verdict.pct_diff:+.1f}%")
+
+            {"good": st.success, "fair": st.info, "bad": st.error}[verdict.tone](
+                f"**{verdict.headline}**\n\n{verdict.detail}"
+            )
+
+            unranked = [a for a in my_side.assets + their_side.assets if not a.ranked]
+            if unranked:
+                st.caption(
+                    "Counted as 0: " + ", ".join(md(a.label) for a in unranked)
+                    + " — outside KeepTradeCut's ranked pool."
+                )
+
+            st.markdown("**What the numbers mean**")
+            used = st.session_state.get("explain_calls", 0)
+
+            if not explain.is_configured():
+                st.info(
+                    "Written analysis is off because no `ANTHROPIC_API_KEY` is configured. "
+                    "The valuation above doesn't need it — see the README to switch it on."
+                )
+            elif used >= EXPLAIN_LIMIT:
+                st.warning(
+                    f"You've used all {EXPLAIN_LIMIT} explanations for this session. "
+                    "Reload the page to reset."
+                )
+            else:
+                context = explain.TradeContext(
+                    league_name=league.get("name", "League"),
+                    team_count=int(league.get("total_rosters") or len(ld.rosters)),
+                    superflex=ld.is_superflex,
+                    te_premium=ld.has_te_premium,
+                    your_team=ld.team_name(my_roster_id),
+                    their_team=ld.team_name(partner_id),
+                    you_send=[(mine[k].label, mine[k].value) for k in give],
+                    you_receive=[(theirs[k].label, theirs[k].value) for k in get],
+                    your_total=my_side.adjusted_total,
+                    their_total=their_side.adjusted_total,
+                    pct_diff=verdict.pct_diff,
+                    your_positions=position_counts(my_roster_id),
+                    their_positions=position_counts(partner_id),
+                )
+                # Cached on the prompt, so re-running the script (every widget
+                # interaction does) never re-bills the same trade.
+                prompt_key = context.as_prompt()
+
+                @st.cache_data(show_spinner=False, ttl=3600)
+                def cached_explanation(prompt_key: str, _ctx) -> str:
+                    return explain.explain_trade(_ctx)
+
+                if st.button("Explain this trade", key=f"explain_{ld.league_id}"):
+                    with st.spinner("Asking Claude..."):
+                        try:
+                            answer = cached_explanation(prompt_key, context)
+                            st.session_state["explain_calls"] = used + 1
+                            st.session_state[f"explanation_{prompt_key}"] = answer
+                        except explain.ExplainerUnavailable as e:
+                            st.warning(str(e))
+
+                stored = st.session_state.get(f"explanation_{prompt_key}")
+                if stored:
+                    st.markdown(stored)
+                    st.caption(
+                        f"Written by Claude ({explain.MODEL}) from the values above. "
+                        f"{EXPLAIN_LIMIT - st.session_state.get('explain_calls', 0)} "
+                        "explanations left this session."
+                    )
+
 
 with tab_board:
     if not board:
@@ -402,61 +722,19 @@ with tab_trades:
                 )
 
 
-@st.cache_resource(show_spinner=False)
-def load_ktc(superflex: bool, te_premium: bool):
-    return KTCValues(superflex=superflex, te_premium=te_premium)
-
-
 with tab_machine:
     st.caption(
         "Score any hypothetical trade between two teams in this league. "
         "Nothing is sent or saved — this is a what-if calculator."
     )
 
-    try:
-        ktc = load_ktc(ld.is_superflex, ld.has_te_premium)
-    except Exception as e:
-        st.error(f"Couldn't load KeepTradeCut values: {e}")
+    if ktc is None:
+        st.error(f"Couldn't load KeepTradeCut values: {ktc_error}")
         st.stop()
 
-    fmt = "Superflex" if ld.is_superflex else "1QB"
-    tep = " + TE premium" if ld.has_te_premium else ""
-    st.caption(f"Using KeepTradeCut **{fmt}{tep}** dynasty values, auto-matched to your league settings.")
-
-    picks_by_roster = ld.owned_picks()
-    roster_ids = sorted(ld.roster_by_id)
-    labels = {rid: f"{ld.team_name(rid)} ({ld.manager_name(rid)})" for rid in roster_ids}
-
-    def asset_options(roster_id: int) -> dict[str, ValuedAsset]:
-        """Every tradeable asset this roster controls, best value first."""
-        options: dict[str, ValuedAsset] = {}
-
-        for pid in (ld.roster_by_id[roster_id].get("players") or []):
-            player = ld.players.get(pid) or {}
-            name = player.get("full_name") or f"{player.get('first_name','')} {player.get('last_name','')}".strip()
-            if not name:
-                continue
-            value = ktc.player_value(name)
-            pos = player.get("position") or "?"
-            team = player.get("team") or "FA"
-            if value is None:
-                options[f"{name} ({pos}-{team}) — unranked"] = ValuedAsset(
-                    f"{name} ({pos})", 0, ranked=False, note="outside KTC's top 500"
-                )
-            else:
-                options[f"{name} ({pos}-{team}) — {value}"] = ValuedAsset(f"{name} ({pos})", value)
-
-        for season, rnd, original in picks_by_roster.get(roster_id, []):
-            value, used = ktc.pick_value(season, rnd)
-            origin = "" if original == roster_id else f" via {ld.team_name(original)}"
-            ordinal = {1: "1st", 2: "2nd", 3: "3rd"}.get(rnd, f"{rnd}th")
-            base = f"{season} {ordinal}{origin}"
-            if value is None:
-                options[f"{base} — unranked"] = ValuedAsset(base, 0, ranked=False, note="not valued by KTC")
-            else:
-                options[f"{base} — {value}"] = ValuedAsset(base, value, note=used)
-
-        return dict(sorted(options.items(), key=lambda kv: kv[1].value, reverse=True))
+    st.caption(
+        f"Using KeepTradeCut **{KTC_FORMAT}** dynasty values, auto-matched to your league settings."
+    )
 
     # Any two teams — this grades a hypothetical, it doesn't act for anyone.
     default_a = roster_ids.index(my_roster_id) if my_roster_id in roster_ids else 0

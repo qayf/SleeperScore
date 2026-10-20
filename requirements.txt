@@ -1,3 +1,7 @@
 streamlit>=1.38
 requests>=2.31
 pandas>=2.0
+
+# Optional: powers the written trade analysis on the My Team tab.
+# Without ANTHROPIC_API_KEY the app still runs; only that section is off.
+anthropic>=1.15

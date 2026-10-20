@@ -11,16 +11,19 @@ import sleeper_client as sc
 
 MAX_WEEK = 18  # sleeper "leg" ceiling for a regular NFL season+playoffs
 
-# Bump this whenever Asset / TradeSide / Trade change shape.
+# Bump this whenever ANYTHING cached by app.py's load() changes shape — the
+# Asset / TradeSide / Trade dataclasses, or LeagueData itself, including
+# simply adding a method to it. A cached instance keeps a reference to the
+# class object it was built from, so a newly added method is missing from it.
 #
 # app.py caches the analysis with @st.cache_resource, which keys only on the
 # cached function's own source and arguments — it does NOT notice edits to
-# this module. Without a version in the key, a deploy that changes these
-# dataclasses keeps serving objects built by the *previous* definition, and
-# the new render code blows up on the attribute that didn't exist yet.
-# That is exactly how adding Asset.meta produced an AttributeError in
-# production while working fine locally against a cold cache.
-SCHEMA_VERSION = 2
+# this module. Without a version in the key, a deploy that changes anything
+# here keeps serving objects built by the *previous* definitions, and the new
+# code blows up on the attribute or method that didn't exist yet. That is
+# exactly how adding Asset.meta produced an AttributeError in production
+# while working fine locally against a cold cache.
+SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -117,6 +120,84 @@ class LeagueData:
     @property
     def draft_rounds(self) -> int:
         return int((self.league.get("settings") or {}).get("draft_rounds") or 4)
+
+    # ---------- roster / player views ----------
+
+    def roster_breakdown(self, roster_id: int) -> dict:
+        """Split a roster into its lineup slots, bench, taxi squad and IR.
+
+        `starters` is positional: entry i fills the i-th non-bench slot in the
+        league's roster_positions. Sleeper writes "0" for an unfilled slot.
+        """
+        roster = self.roster_by_id.get(roster_id) or {}
+        starters = list(roster.get("starters") or [])
+        slots = [p for p in (self.league.get("roster_positions") or []) if p != "BN"]
+
+        lineup: list[tuple[str, str | None]] = []
+        for i, slot in enumerate(slots):
+            pid = starters[i] if i < len(starters) else None
+            lineup.append((slot, pid if pid and pid != "0" else None))
+
+        taxi = [p for p in (roster.get("taxi") or []) if p]
+        reserve = [p for p in (roster.get("reserve") or []) if p]
+        spoken_for = {p for p in starters if p and p != "0"} | set(taxi) | set(reserve)
+        bench = [p for p in (roster.get("players") or []) if p not in spoken_for]
+
+        return {"lineup": lineup, "bench": bench, "taxi": taxi, "reserve": reserve}
+
+    def player_week_stats(self, player_id: str, week: int) -> dict | None:
+        """Raw stat line for one week, or None if the player didn't appear."""
+        return self._week_stats(week).get(player_id)
+
+    def player_profile(self, player_id: str) -> dict:
+        """Bio plus a week-by-week scoring line under this league's settings."""
+        p = self.players.get(player_id) or {}
+        end_week = self.current_scoreable_week()
+
+        weeks: list[dict] = []
+        for week in range(1, end_week + 1):
+            raw = self.player_week_stats(player_id, week)
+            weeks.append({
+                "week": week,
+                "points": self.player_points_week(player_id, week),
+                # distinguishes "didn't play" from "played and scored nothing"
+                "played": bool(raw and (raw.get("gp") or raw.get("gms_active"))),
+            })
+
+        played = [w for w in weeks if w["played"]]
+        total = round(sum(w["points"] for w in weeks), 2)
+
+        height = p.get("height")
+        if height and str(height).isdigit():  # Sleeper stores inches as a string
+            height = f"{int(height) // 12}'{int(height) % 12}\""
+
+        return {
+            "player_id": player_id,
+            "name": self.player_display_name(player_id),
+            "position": p.get("position") or "—",
+            "team": p.get("team") or "FA",
+            "age": p.get("age"),
+            "years_exp": p.get("years_exp"),
+            "height": height,
+            "weight": p.get("weight"),
+            "college": p.get("college"),
+            "status": p.get("status"),
+            "injury_status": p.get("injury_status"),
+            "weeks": weeks,
+            "total_points": total,
+            "games_played": len(played),
+            "avg_points": round(total / len(played), 2) if played else 0.0,
+            "best_week": max(played, key=lambda w: w["points"]) if played else None,
+        }
+
+    def player_display_name(self, player_id: str) -> str:
+        """Just the name — no position/team suffix. DEF entries carry only a
+        team name, so fall back through the available fields."""
+        p = self.players.get(player_id)
+        if not p:
+            return f"Player {player_id}"
+        name = p.get("full_name") or f"{p.get('first_name', '')} {p.get('last_name', '')}".strip()
+        return name or p.get("last_name") or str(player_id)
 
     # ---------- draft pick ownership ----------
 

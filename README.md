@@ -96,6 +96,48 @@ derived one-line form still used by the player search filter.
 > raises `AttributeError` on the field that didn't exist yet. The version is
 > passed into `load()` purely so it lands in the cache key.
 
+## My Team
+
+Your own roster in the selected league (resolved from the Sleeper username you
+entered, as owner or co-owner):
+
+- Every player, grouped by lineup slot, then bench, taxi squad and IR, with
+  each one's KeepTradeCut value and points scored this season under your
+  league's scoring.
+- **Select any row** for that player's detail: bio, KTC value, season total,
+  games played, per-game average, best week, and a week-by-week bar chart.
+  Weeks the player didn't appear are listed rather than drawn as zeroes.
+- **Draft a trade** against any other team, graded with the same KTC maths as
+  the Trade Calculator — but with your side fixed to your own roster. Nothing
+  is sent; see the read-only note above.
+
+### Written analysis (optional, needs an API key)
+
+The "Explain this trade" button asks Claude to explain *why* the valuation
+landed where it did — positional scarcity, the superflex QB premium, age
+curves, consolidation, how far out the picks are — using each side's roster
+makeup as context. The numbers are passed in as authoritative so the model
+explains them rather than recomputing them.
+
+Set `ANTHROPIC_API_KEY` to switch it on, as an environment variable locally or
+in Streamlit Cloud's Settings → Secrets:
+
+```toml
+ANTHROPIC_API_KEY = "sk-ant-..."
+```
+
+Without it the button is replaced by a note and everything else works
+unchanged — the valuation never depends on it.
+
+**This costs money per click, and anyone who can open the app can click it.**
+Mitigations in place: it only fires on an explicit button press, answers are
+cached per trade for an hour so re-renders don't re-bill, and each browser
+session is capped (`EXPLAIN_LIMIT` in `app.py`, default 15). If you deploy
+publicly, consider a key with a spend limit.
+
+Model: `claude-opus-5-5` at low effort with a cached system prompt — the
+judgement is small and the arithmetic is already done.
+
 ## Trade Calculator
 
 A third tab grades a **hypothetical** trade between any two teams in the

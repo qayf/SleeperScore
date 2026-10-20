@@ -202,6 +202,13 @@ between leagues, or **Change user** to look up someone else.
 - Weekly stats and the player directory are cached to disk under `cache/`
   to avoid hammering Sleeper. Use the sidebar "Clear cache" button, or
   delete the `cache/` folder, to force a full refresh.
+- **A week still being played and a finished week are cached under separate
+  keys**, and that separation matters. They shared one key once, so a week
+  fetched before it was played left an empty file that `ttl=None` ("trust any
+  file that exists") then froze permanently — every player looked like they
+  had missed weeks 1-3, and because trade nets come from the same stats, the
+  whole leaderboard was understated. A finished week that somehow comes back
+  empty is also re-fetched rather than cached as empty.
 - A trade's points start accruing from the week it was processed, not from
   the exact moment during that week it happened.
 - KTC has no public API, so values are read from the `playersArray` embedded

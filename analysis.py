@@ -23,7 +23,7 @@ MAX_WEEK = 18  # sleeper "leg" ceiling for a regular NFL season+playoffs
 # code blows up on the attribute or method that didn't exist yet. That is
 # exactly how adding Asset.meta produced an AttributeError in production
 # while working fine locally against a cold cache.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 @dataclass

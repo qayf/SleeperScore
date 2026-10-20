@@ -143,16 +143,30 @@ def get_players() -> dict:
 def get_week_stats(season: str, week: int, season_type: str = "regular", final: bool = True) -> dict:
     """player_id -> raw stat category totals for one week.
 
-    `final=False` (the current/in-progress week) is cached briefly since
-    scores are still changing; completed weeks are cached forever.
+    `final=False` (a week still being played, or not played yet) is cached
+    only briefly, since the numbers are still moving. A completed week is
+    cached forever.
+
+    Live and final results are kept under SEPARATE cache keys, and that
+    separation is the whole point. They used to share one key, which meant a
+    file written while the week was still live got frozen permanently the
+    moment the week turned "final" — `ttl=None` says "trust any file that
+    exists", so a week fetched before it was played stayed empty forever and
+    every player looked like they had missed it. Keeping the keys apart means
+    the first *final* read can never be served a *live* capture: it misses,
+    fetches the complete week, and caches that.
     """
     if week < 1:
         return {}
+    url = f"{STATS_BASE}/v1/stats/nfl/{season_type}/{season}/{week}"
+    key = f"stats_{season}_{season_type}_{week}" + ("" if final else "_live")
     try:
-        return _get(
-            f"{STATS_BASE}/v1/stats/nfl/{season_type}/{season}/{week}",
-            cache_key=f"stats_{season}_{season_type}_{week}",
-            ttl=None if final else 300,
-        )
+        data = _get(url, cache_key=key, ttl=None if final else 300)
+        # A finished week is never empty. If one comes back with nothing, it's
+        # a bad capture rather than a real result, so go back to the API once
+        # instead of caching emptiness forever.
+        if final and not data:
+            data = _get(url, cache_key=key, ttl=None, fresh=True)
+        return data
     except requests.HTTPError:
         return {}
